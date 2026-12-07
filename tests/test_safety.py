@@ -242,6 +242,65 @@ class ExecutionTests(unittest.TestCase):
         self.assertFalse(result["success"])
         client.cancel.assert_called_once_with("order-2")
 
+    def test_market_buy_accepts_decimal_fill_strings(self):
+        client = Mock()
+        client.get_order_book.return_value = SimpleNamespace(
+            asks=[SimpleNamespace(price="0.54")]
+        )
+        client.create_market_order.return_value = "signed"
+        client.post_order.return_value = {
+            "success": True,
+            "status": "matched",
+            "orderID": "order-dec",
+            "makingAmount": "4.995",
+            "takingAmount": "9.25",
+        }
+        with patch.object(polymarket_client, "get_client", return_value=client):
+            result = polymarket_client.place_market_order("token", "yes", 5)
+
+        self.assertTrue(result["success"])
+        self.assertAlmostEqual(result["amount_spent"], 4.995)
+        self.assertAlmostEqual(result["size"], 9.25)
+
+    def test_limit_order_forwards_neg_risk_and_surfaces_clob_rejection(self):
+        client = Mock()
+        client.create_order.return_value = "signed-limit"
+        client.post_order.return_value = {
+            "success": False,
+            "errorMsg": "INVALID_ORDER_MIN_TICK_SIZE",
+        }
+        with patch.object(polymarket_client, "get_client", return_value=client):
+            rejected = polymarket_client.place_limit_order(
+                "tok-neg", "buy", 10.0, 0.48, neg_risk=True
+            )
+
+        self.assertFalse(rejected["success"])
+        self.assertEqual(rejected["error"], "INVALID_ORDER_MIN_TICK_SIZE")
+        self.assertEqual(len(client.create_order.call_args.args), 2)
+        self.assertTrue(client.create_order.call_args.args[1].neg_risk)
+
+    def test_get_open_orders_uses_open_order_params_and_quotes_snap_to_tick(self):
+        client = Mock()
+        client.get_orders.return_value = [{"id": "o1"}]
+        with patch.object(polymarket_client, "get_client", return_value=client):
+            orders = polymarket_client.get_open_orders("tok-123")
+
+        self.assertEqual(orders, [{"id": "o1"}])
+        passed_params = client.get_orders.call_args.args[0]
+        self.assertEqual(passed_params.asset_id, "tok-123")
+
+        # Odd-tick spread (0.49 / 0.50 -> mid 0.495) must snap to 0.01 ticks (0.47 / 0.52, not 0.475 / 0.515)
+        with patch.object(
+            polymarket_client,
+            "get_market_info",
+            return_value={"best_bid": 0.49, "best_ask": 0.50},
+        ):
+            quotes = polymarket_client.compute_maker_quotes("tok-123", spread_ticks=2, tick_size=0.01)
+
+        self.assertTrue(quotes["valid"])
+        self.assertEqual(quotes["bid"], 0.47)
+        self.assertEqual(quotes["ask"], 0.52)
+
 
 class EvolutionAndExitTests(unittest.TestCase):
     def setUp(self):
