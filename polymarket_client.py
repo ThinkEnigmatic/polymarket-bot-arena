@@ -6,7 +6,13 @@ import math
 from pathlib import Path
 
 from py_clob_client.client import ClobClient
-from py_clob_client.clob_types import MarketOrderArgs, OrderArgs, OrderType
+from py_clob_client.clob_types import (
+    MarketOrderArgs,
+    OpenOrderParams,
+    OrderArgs,
+    OrderType,
+    PartialCreateOrderOptions,
+)
 from py_clob_client.order_builder.constants import BUY
 from py_order_utils.model import POLY_PROXY
 
@@ -141,9 +147,12 @@ def place_market_order(
             return {"success": False, "error": error, "result": result}
 
         try:
-            # CLOB order responses use six-decimal token base units.
-            amount_spent = int(result["makingAmount"]) / 1e6
-            shares_received = int(result["takingAmount"]) / 1e6
+            # CLOB responses may encode fill amounts as 6-decimal integer strings ("5000000")
+            # or decimal token strings ("5.0").
+            raw_making = str(result["makingAmount"]).strip()
+            raw_taking = str(result["takingAmount"]).strip()
+            amount_spent = float(raw_making) if "." in raw_making else int(raw_making) / 1e6
+            shares_received = float(raw_taking) if "." in raw_taking else int(raw_taking) / 1e6
         except (KeyError, TypeError, ValueError):
             logger.critical(f"Matched order response omitted fill amounts: {result}")
             return {
@@ -229,8 +238,28 @@ def place_limit_order(
             token_id=token_id,
         )
 
-        signed_order = client.create_order(order_args)
+        if neg_risk:
+            signed_order = client.create_order(
+                order_args,
+                PartialCreateOrderOptions(neg_risk=True),
+            )
+        else:
+            signed_order = client.create_order(order_args)
         result = client.post_order(signed_order, clob_order_type)
+        if not isinstance(result, dict):
+            return {"success": False, "error": "Unexpected non-dict CLOB response", "result": result}
+        if result.get("success") is False or result.get("errorMsg"):
+            err_msg = result.get("errorMsg") or f"Limit order rejected (status={result.get('status', 'unknown')})"
+            logger.warning(f"Polymarket limit order rejected: {err_msg}")
+            return {
+                "success": False,
+                "order_id": result.get("orderID"),
+                "price": price,
+                "size": size,
+                "status": result.get("status", "rejected"),
+                "error": err_msg,
+                "result": result,
+            }
 
         logger.info(
             f"Polymarket limit order posted: {side} {size} @ {price:.4f} "
@@ -273,10 +302,10 @@ def get_open_orders(token_id: str | None = None) -> list[dict]:
     """
     try:
         client = get_client()
-        params = {}
         if token_id:
-            params["token_id"] = token_id
-        orders = client.get_orders(**params) if params else client.get_orders()
+            orders = client.get_orders(OpenOrderParams(asset_id=token_id))
+        else:
+            orders = client.get_orders()
         return orders if isinstance(orders, list) else []
     except Exception as e:
         logger.error(f"get_open_orders failed: {e}")
@@ -313,13 +342,17 @@ def compute_maker_quotes(
     best_bid = info.get("best_bid", 0.0)
     best_ask = info.get("best_ask", 1.0)
 
-    if best_bid <= 0 or best_ask >= 1 or best_ask <= best_bid:
+    if tick_size <= 0 or best_bid <= 0 or best_ask >= 1 or best_ask <= best_bid:
         return {"mid": 0.5, "bid": 0.0, "ask": 1.0, "size": size, "valid": False}
 
     mid = round((best_bid + best_ask) / 2, 4)
     half = spread_ticks * tick_size
-    bid = round(max(0.01, mid - half), 4)
-    ask = round(min(0.99, mid + half), 4)
+    raw_bid = math.floor(((mid - half) + 1e-12) / tick_size) * tick_size
+    raw_ask = math.ceil(((mid + half) - 1e-12) / tick_size) * tick_size
+    bid = round(max(tick_size, raw_bid), 4)
+    ask = round(min(1.0 - tick_size, raw_ask), 4)
+    if ask <= bid:
+        return {"mid": mid, "bid": 0.0, "ask": 1.0, "size": size, "valid": False}
 
     return {"mid": mid, "bid": bid, "ask": ask, "size": size, "valid": True}
 
